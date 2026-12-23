@@ -45,6 +45,8 @@ jobs:
     name: Deploy
     needs: build
     if: github.ref == 'refs/heads/main'
+    # Only main, and only once a reviewer approves (the environment's rules).
+    environment: production
     runs-on: ubuntu-24.04
     permissions:
       id-token: write
