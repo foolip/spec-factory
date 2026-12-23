@@ -382,7 +382,8 @@ def check_branch_protection(update, repo):
 # The deploy job (see .github/workflows/build.yml.template) runs in this
 # environment, and whatwg/sts only gives upload credentials to jobs in it.
 # GitHub runs the job only from the main branch, and only once one of the
-# standard's editors approves it. There are no secrets in it.
+# standard's editors approves it; repository admins can't bypass that (GitHub
+# lets them by default). There are no secrets in it.
 ENVIRONMENT = "production"
 MAX_REVIEWERS = 6  # GitHub's limit
 
@@ -411,12 +412,15 @@ def check_environment(update, repo):
             problems.append("{} environment isn't limited to selected branches".format(ENVIRONMENT))
         if any(r["type"] == "wait_timer" and r.get("wait_timer") for r in current.get("protection_rules", [])):
             problems.append("{} environment has a wait timer".format(ENVIRONMENT))
+        if current.get("can_admins_bypass", True):
+            problems.append("administrators can bypass the {} environment's rules".format(ENVIRONMENT))
     if problems and not update and current is None:
         return problems
     if problems and update:
         gh_api("-X", "PUT", path, input={
             "wait_timer": 0,
             "prevent_self_review": False,
+            "can_admins_bypass": False,
             "reviewers": reviewers,
             "deployment_branch_policy": {"protected_branches": False, "custom_branch_policies": True},
         })

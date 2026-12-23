@@ -15,7 +15,7 @@ This repository enables repositories of WHATWG standards to be organized central
   - `"require_up_to_date": true`: branches must be up to date with the default branch before merging.
 - The default branch has no classic branch protection left, which the rulesets replace. It's only deleted once all the rules above are in effect. Reading it needs admin access; otherwise it's skipped.
 - Its `standard` custom property is true, which [whatwg/sts](https://github.com/whatwg/sts) requires before it gives upload credentials. Only organization owners can set it, so this is only checked; an owner sets it in the repository's or the organization's settings.
-- A `production` environment exists, which the workflow's deploy job runs in and which [whatwg/sts](https://github.com/whatwg/sts) requires before it gives upload credentials. GitHub runs the deploy job only from the `main` branch (the environment's only deployment branch policy) and only once one of the standard's editors approves it (its required reviewers, at most 6). It holds no secrets.
+- A `production` environment exists, which the workflow's deploy job runs in and which [whatwg/sts](https://github.com/whatwg/sts) requires before it gives upload credentials. GitHub runs the deploy job only from the `main` branch (the environment's only deployment branch policy) and only once one of the standard's editors approves it (its required reviewers, at most 6), and administrators can't bypass that (GitHub's default lets them). It holds no secrets.
 
 With `--all`, the organization is checked too: the `standard` custom property must only be editable by organization actors (otherwise any repository admin could make their repository a standard), and no repository outside whatwg/sg's `db.json` may have it set.
 
