@@ -15,8 +15,6 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      # For the R2 credentials step.
-      id-token: write
     steps:
     - uses: actions/checkout@v6
       with:
@@ -25,15 +23,38 @@ jobs:
       with:
         python-version: "3.14"@@build_with_node@@
     - run: pip install bikeshed && bikeshed update
-    # Short-lived credentials for the Cloudflare R2 bucket, which deploy.sh
-    # uploads to when they're set. See
-    # https://github.com/whatwg/sts.
-    - name: Get R2 credentials
-      if: github.ref == 'refs/heads/main'
-      uses: whatwg/sts@main
     # Note: `make deploy` will do a deploy dry run on PRs.
     - run: make deploy
       env:
         SERVER: ${{ secrets.MARQUEE_SERVER }}
         SERVER_PUBLIC_KEY: ${{ secrets.MARQUEE_PUBLIC_KEY }}
         SERVER_DEPLOY_KEY: ${{ secrets.MARQUEE_DEPLOY_KEY }}
+    # The built site, for the deploy job.
+    - uses: actions/upload-artifact@v7
+      if: github.ref == 'refs/heads/main'
+      with:
+        name: site
+        path: @@shortname@@.spec.whatwg.org
+        include-hidden-files: true
+        retention-days: 1
+  # Uploads the site to the Cloudflare R2 bucket, with short-lived credentials
+  # from whatwg/sts. A job of its own, so that none of the build's tools run
+  # while the credentials exist. See
+  # https://github.com/whatwg/misc-server/issues/107.
+  deploy:
+    name: Deploy
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+    steps:
+    - uses: actions/download-artifact@v8
+      with:
+        name: site
+        path: @@shortname@@.spec.whatwg.org
+    - name: Get R2 credentials
+      uses: whatwg/sts@main
+    - run: |
+        curl --fail --silent --show-error --remote-name https://resources.whatwg.org/build/upload.sh
+        bash upload.sh @@shortname@@.spec.whatwg.org
