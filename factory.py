@@ -380,7 +380,7 @@ def check_branch_protection(update, repo):
 
 
 # The deploy job (see .github/workflows/build.yml.template) runs in this
-# environment, and whatwg/sts only gives upload credentials to jobs in it.
+# environment, and whatwg/deploy only gives upload credentials to jobs in it.
 # GitHub runs the job only from the main branch, and only once one of the
 # standard's editors approves it; repository admins can't bypass that (GitHub
 # lets them by default). There are no secrets in it.
