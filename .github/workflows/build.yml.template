@@ -15,8 +15,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      # For short-lived R2 upload credentials, see
-      # https://resources.whatwg.org/build/r2-credentials.sh.
+      # For the R2 credentials step.
       id-token: write
     steps:
     - uses: actions/checkout@v6
@@ -26,6 +25,12 @@ jobs:
       with:
         python-version: "3.14"@@build_with_node@@
     - run: pip install bikeshed && bikeshed update
+    # Short-lived credentials for the Cloudflare R2 bucket, which deploy.sh
+    # uploads to when they're set. See
+    # https://github.com/whatwg/misc-server/tree/main/cloudflare.
+    - name: Get R2 credentials
+      if: github.ref == 'refs/heads/main'
+      uses: whatwg/misc-server/cloudflare/credentials@main
     # Note: `make deploy` will do a deploy dry run on PRs.
     - run: make deploy
       env:
