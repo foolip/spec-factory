@@ -31,7 +31,7 @@ jobs:
         SERVER_DEPLOY_KEY: ${{ secrets.MARQUEE_DEPLOY_KEY }}
     # The built site, for the deploy job.
     - uses: actions/upload-artifact@v7
-      if: github.ref == 'refs/heads/main'
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main'
       with:
         name: site
         path: @@shortname@@.spec.whatwg.org
@@ -44,7 +44,7 @@ jobs:
   deploy:
     name: Deploy
     needs: build
-    if: github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     # Only main, and only once a reviewer approves (the environment's rules).
     environment: production
     runs-on: ubuntu-24.04
