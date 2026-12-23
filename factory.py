@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 
-import argparse, os, subprocess, uuid, json, requests
+import argparse, os, subprocess, uuid, json, requests, urllib.parse
 
 OBSOLETE_FILES = [".travis.yml", "deploy_key.enc", "CONTRIBUTING.md", "PULL_REQUEST_TEMPLATE.md"]
 TEMPLATES = {}
@@ -447,45 +447,69 @@ def check_environment(update, repo):
     return problems
 
 
-# whatwg/sts gives upload credentials to whatwg/<name> only if its "standard"
-# custom property is true. Only organization owners can set it (through the
-# organization, which needs the admin:org scope), so this only checks it.
-PROPERTY = "standard"
+# whatwg/deploy gives a repository upload credentials for the site in its
+# "site" custom property: a standard's host, like fullscreen.spec.whatwg.org,
+# or "whatwg.org" for whatwg/whatwg.org's sites. Only organization owners can
+# set it (through the organization, which needs the admin:org scope), so this
+# only checks it.
+PROPERTY = "site"
+SITE_REPOSITORY = ("whatwg/whatwg.org", "whatwg.org")
 
 
-def check_standard_property(update, repo):
+def standard_host(shortname):
+    """A standard's host, from its href in db.json."""
+    for workstream in DB["workstreams"]:
+        for standard in workstream["standards"]:
+            if href_to_shortname(standard["href"]) == shortname:
+                return urllib.parse.urlsplit(standard["href"]).hostname
+    raise RuntimeError("{} isn't in db.json".format(shortname))
+
+
+def check_site_property(update, repo):
+    expected = standard_host(repo.split("/")[1])
     values = {v["property_name"]: v["value"] for v in gh_json("repos/{}/properties/values".format(repo))}
-    if values.get(PROPERTY) == "true":
+    if values.get(PROPERTY) == expected:
         return []
-    return ["the \"{}\" custom property is {}, not true; an organization owner needs to set it (whatwg/sts "
-            "won't give it upload credentials until then)".format(PROPERTY, values.get(PROPERTY) or "unset")]
+    return ["the \"{}\" custom property is {}, not {}; an organization owner needs to set it (whatwg/deploy "
+            "won't give it upload credentials until then)".format(PROPERTY, values.get(PROPERTY) or "unset", expected)]
 
 
-def check_standard_property_everywhere(shortnames):
+def check_site_property_everywhere(shortnames):
     """Organization-wide: the property is only editable by organization actors,
-    and no repository other than the standards has it set. Returns problems."""
+    every value belongs to the repository it's on (a standard's own host, or
+    whatwg.org for whatwg/whatwg.org), and no value is on two repositories.
+    Returns problems."""
     problems = []
     try:
         schema = gh_json("orgs/{}/properties/schema/{}".format(ORG, PROPERTY))
     except RuntimeError as e:
         return ["couldn't read the \"{}\" custom property: {}".format(PROPERTY, e)]
     if schema.get("values_editable_by", "org_actors") != "org_actors":
-        problems.append("repository admins can set the \"{}\" custom property, so any of them could make their "
-                        "repository a standard; only organization actors should".format(PROPERTY))
+        problems.append("repository admins can set the \"{}\" custom property, so any of them could deploy to any "
+                        "site; only organization actors should".format(PROPERTY))
     try:
         pages = json.loads(gh_api("orgs/{}/properties/values".format(ORG), "--paginate", "--slurp"))
     except RuntimeError as e:
         return problems + ["couldn't list repositories' custom properties: {}".format(e)]
-    standards = {"{}/{}".format(ORG, s) for s in shortnames}
+    expected = {"{}/{}".format(ORG, s): standard_host(s) for s in shortnames}
+    expected[SITE_REPOSITORY[0]] = SITE_REPOSITORY[1]
+    seen = {}
     for repo in (r for page in pages for r in page):
-        values = {v["property_name"]: v["value"] for v in repo["properties"]}
-        if values.get(PROPERTY) == "true" and repo["repository_full_name"] not in standards:
-            problems.append("{} has \"{}\" set but isn't a standard in whatwg/sg's db.json".format(
-                repo["repository_full_name"], PROPERTY))
+        name = repo["repository_full_name"]
+        value = {v["property_name"]: v["value"] for v in repo["properties"]}.get(PROPERTY)
+        if not value:
+            continue
+        if value in seen:
+            problems.append("{} and {} both have \"{}\" {}".format(seen[value], name, PROPERTY, value))
+        seen[value] = name
+        if expected.get(name) != value:
+            problems.append("{} has \"{}\" {}, but {}".format(
+                name, PROPERTY, value, "should have {}".format(expected[name]) if name in expected
+                else "isn't a standard in whatwg/sg's db.json, or whatwg/whatwg.org"))
     return problems
 
 
-REPO_CHECKS = [check_bot_access, check_branch_protection, check_environment, check_standard_property]
+REPO_CHECKS = [check_bot_access, check_branch_protection, check_environment, check_site_property]
 
 
 def settings(shortnames, update, everywhere=False):
@@ -494,7 +518,7 @@ def settings(shortnames, update, everywhere=False):
     ok = True
     if everywhere:
         print(ORG)
-        problems = check_standard_property_everywhere(shortnames)
+        problems = check_site_property_everywhere(shortnames)
         for problem in problems:
             print("  problem: {}".format(problem))
         ok = not problems
