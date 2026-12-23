@@ -509,7 +509,38 @@ def check_site_property_everywhere(shortnames):
     return problems
 
 
-REPO_CHECKS = [check_bot_access, check_branch_protection, check_environment, check_site_property]
+OWNERS = []
+
+
+def organization_owners():
+    if not OWNERS:
+        OWNERS.extend(m["login"] for page in json.loads(gh_api(
+            "orgs/{}/members?role=admin&per_page=100".format(ORG), "--paginate", "--slurp")) for m in page)
+    return OWNERS
+
+
+def check_no_admins(update, repo):
+    """Nobody but the organization's owners (who are admins everywhere) has
+    admin access, directly or through a team. A repository's admins can change
+    its rulesets and its production environment, which amounts to deploying
+    anything to its site. Only checked, as fixing it takes access away from
+    people: give them maintain or write instead."""
+    owners = organization_owners()
+    users = json.loads(gh_api("repos/{}/collaborators?affiliation=direct&per_page=100".format(repo),
+                              "--paginate", "--slurp"))
+    admins = sorted(u["login"] for page in users for u in page
+                    if u.get("permissions", {}).get("admin") and u["login"] not in owners)
+    teams = json.loads(gh_api("repos/{}/teams?per_page=100".format(repo), "--paginate", "--slurp"))
+    admin_teams = sorted(t["slug"] for page in teams for t in page if t.get("permission") == "admin")
+    problems = []
+    if admins:
+        problems.append("admin access, which only organization owners should have: {}".format(", ".join(admins)))
+    if admin_teams:
+        problems.append("admin access through teams: {}".format(", ".join(admin_teams)))
+    return problems
+
+
+REPO_CHECKS = [check_bot_access, check_no_admins, check_branch_protection, check_environment, check_site_property]
 
 
 def settings(shortnames, update, everywhere=False):
