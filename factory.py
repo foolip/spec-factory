@@ -443,12 +443,57 @@ def check_environment(update, repo):
     return problems
 
 
-REPO_CHECKS = [check_bot_access, check_branch_protection, check_environment]
+# whatwg/sts gives upload credentials to whatwg/<name> only if its "standard"
+# custom property is true. Only organization owners can set it (through the
+# organization, which needs the admin:org scope), so this only checks it.
+PROPERTY = "standard"
 
 
-def settings(shortnames, update):
-    """Returns whether all settings are (now) correct."""
+def check_standard_property(update, repo):
+    values = {v["property_name"]: v["value"] for v in gh_json("repos/{}/properties/values".format(repo))}
+    if values.get(PROPERTY) == "true":
+        return []
+    return ["the \"{}\" custom property is {}, not true; an organization owner needs to set it (whatwg/sts "
+            "won't give it upload credentials until then)".format(PROPERTY, values.get(PROPERTY) or "unset")]
+
+
+def check_standard_property_everywhere(shortnames):
+    """Organization-wide: the property is only editable by organization actors,
+    and no repository other than the standards has it set. Returns problems."""
+    problems = []
+    try:
+        schema = gh_json("orgs/{}/properties/schema/{}".format(ORG, PROPERTY))
+    except RuntimeError as e:
+        return ["couldn't read the \"{}\" custom property: {}".format(PROPERTY, e)]
+    if schema.get("values_editable_by", "org_actors") != "org_actors":
+        problems.append("repository admins can set the \"{}\" custom property, so any of them could make their "
+                        "repository a standard; only organization actors should".format(PROPERTY))
+    try:
+        pages = json.loads(gh_api("orgs/{}/properties/values".format(ORG), "--paginate", "--slurp"))
+    except RuntimeError as e:
+        return problems + ["couldn't list repositories' custom properties: {}".format(e)]
+    standards = {"{}/{}".format(ORG, s) for s in shortnames}
+    for repo in (r for page in pages for r in page):
+        values = {v["property_name"]: v["value"] for v in repo["properties"]}
+        if values.get(PROPERTY) == "true" and repo["repository_full_name"] not in standards:
+            problems.append("{} has \"{}\" set but isn't a standard in whatwg/sg's db.json".format(
+                repo["repository_full_name"], PROPERTY))
+    return problems
+
+
+REPO_CHECKS = [check_bot_access, check_branch_protection, check_environment, check_standard_property]
+
+
+def settings(shortnames, update, everywhere=False):
+    """Returns whether all settings are (now) correct. With everywhere (for
+    --all), also checks the organization."""
     ok = True
+    if everywhere:
+        print(ORG)
+        problems = check_standard_property_everywhere(shortnames)
+        for problem in problems:
+            print("  problem: {}".format(problem))
+        ok = not problems
     for shortname in shortnames:
         repo = "{}/{}".format(ORG, shortname)
         print(repo)
@@ -502,7 +547,7 @@ def main():
         else:
             parser.print_help()
             exit(1)
-        exit(0 if settings(shortnames, args.update_settings) else 1)
+        exit(0 if settings(shortnames, args.update_settings, everywhere=args.all) else 1)
 
     if args.single and not args.create_prs:
         update_files(args.single[0], args.single[1])

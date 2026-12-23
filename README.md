@@ -14,9 +14,12 @@ This repository enables repositories of WHATWG standards to be organized central
   - `"extra_required_checks": ["Test"]`: checks required in addition to `Build` and `Participation`.
   - `"require_up_to_date": true`: branches must be up to date with the default branch before merging.
 - The default branch has no classic branch protection left, which the rulesets replace. It's only deleted once all the rules above are in effect. Reading it needs admin access; otherwise it's skipped.
+- Its `standard` custom property is true, which [whatwg/sts](https://github.com/whatwg/sts) requires before it gives upload credentials. Only organization owners can set it, so this is only checked; an owner sets it in the repository's or the organization's settings.
 - A `production` environment exists, which the workflow's deploy job runs in and which [whatwg/sts](https://github.com/whatwg/sts) requires before it gives upload credentials. GitHub runs the deploy job only from the `main` branch (the environment's only deployment branch policy) and only once one of the standard's editors approves it (its required reviewers, at most 6). It holds no secrets.
 
-A new standard is covered by running `--update-settings` for it.
+With `--all`, the organization is checked too: the `standard` custom property must only be editable by organization actors (otherwise any repository admin could make their repository a standard), and no repository outside whatwg/sg's `db.json` may have it set.
+
+A new standard is covered by running `--update-settings` for it, and an organization owner setting its `standard` custom property.
 
 To see how all the organization's repositories are protected today (organization rulesets, and per repository its classic branch protection, its own rulesets whether active or not, and the rules in effect), grouped by identical protection of the default branch, run `./branch-protection-report.py` (`--json` for the raw data, `--include-archived` to include archived repositories). Reading classic protection needs admin access.
 
