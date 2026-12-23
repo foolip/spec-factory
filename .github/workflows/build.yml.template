@@ -37,10 +37,10 @@ jobs:
         path: @@shortname@@.spec.whatwg.org
         include-hidden-files: true
         retention-days: 1
-  # Uploads the site to the Cloudflare R2 bucket, with short-lived credentials
-  # from whatwg/sts. A job of its own, so that none of the build's tools run
-  # while the credentials exist. See
-  # https://github.com/whatwg/misc-server/issues/107.
+  # Uploads the site to the Cloudflare R2 bucket, with short-lived credentials,
+  # deleting what the build no longer produces. A job of its own, so that none
+  # of the build's tools run while the credentials exist. See
+  # https://github.com/whatwg/deploy.
   deploy:
     name: Deploy
     needs: build
@@ -51,12 +51,4 @@ jobs:
     permissions:
       id-token: write
     steps:
-    - uses: actions/download-artifact@v8
-      with:
-        name: site
-        path: @@shortname@@.spec.whatwg.org
-    - name: Get R2 credentials
-      uses: whatwg/sts@main
-    - run: |
-        curl --fail --silent --show-error --remote-name https://resources.whatwg.org/build/upload.sh
-        bash upload.sh @@shortname@@.spec.whatwg.org
+    - uses: whatwg/deploy@main
