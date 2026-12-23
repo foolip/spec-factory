@@ -14,6 +14,7 @@ This repository enables repositories of WHATWG standards to be organized central
   - `"extra_required_checks": ["Test"]`: checks required in addition to `Build` and `Participation`.
   - `"require_up_to_date": true`: branches must be up to date with the default branch before merging.
 - The default branch has no classic branch protection left, which the rulesets replace. It's only deleted once all the rules above are in effect. Reading it needs admin access; otherwise it's skipped.
+- A `production` environment exists, which the workflow's deploy job runs in and which [whatwg/sts](https://github.com/whatwg/sts) requires before it gives upload credentials. GitHub runs the deploy job only from the `main` branch (the environment's only deployment branch policy) and only once one of the standard's editors approves it (its required reviewers, at most 6). It holds no secrets.
 
 A new standard is covered by running `--update-settings` for it.
 

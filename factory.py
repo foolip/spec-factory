@@ -228,6 +228,15 @@ def editors(shortname):
     raise RuntimeError("{} isn't in db.json".format(shortname))
 
 
+def editor_logins(shortname):
+    """The editors' GitHub logins, sorted. Raises if db.json lacks any."""
+    people = editors(shortname)
+    unmapped = [name for name, login in people if not login]
+    if unmapped:
+        raise RuntimeError("no \"github\" in whatwg/sg's db.json for: {}".format(", ".join(unmapped)))
+    return sorted({login for _, login in people})
+
+
 USER_IDS = {}
 
 
@@ -250,10 +259,7 @@ def desired_rulesets(repo):
     unknown = set(settings) - SETTINGS
     if unknown:
         raise RuntimeError("unknown settings in factory.json: {}".format(", ".join(sorted(unknown))))
-    people = editors(shortname)
-    unmapped = [name for name, login in people if not login]
-    if unmapped:
-        raise RuntimeError("no \"github\" in whatwg/sg's db.json for: {}".format(", ".join(unmapped)))
+    logins = editor_logins(shortname)
 
     checks = REQUIRED_CHECKS + [c for c in settings.get("extra_required_checks", []) if c not in REQUIRED_CHECKS]
     rulesets = {}
@@ -269,7 +275,7 @@ def desired_rulesets(repo):
     ])
     rulesets[APPROVAL_RULESET] = ruleset(APPROVAL_RULESET, [pull_request_rule(1)], [
         {"actor_type": "User", "actor_id": user_id(login), "bypass_mode": "pull_request"}
-        for login in sorted({login for _, login in people})])
+        for login in logins])
     return rulesets
 
 
@@ -373,7 +379,71 @@ def check_branch_protection(update, repo):
     return []
 
 
-REPO_CHECKS = [check_bot_access, check_branch_protection]
+# The deploy job (see .github/workflows/build.yml.template) runs in this
+# environment, and whatwg/sts only gives upload credentials to jobs in it.
+# GitHub runs the job only from the main branch, and only once one of the
+# standard's editors approves it. There are no secrets in it.
+ENVIRONMENT = "production"
+MAX_REVIEWERS = 6  # GitHub's limit
+
+
+def check_environment(update, repo):
+    shortname = repo.split("/")[1]
+    logins = editor_logins(shortname)
+    if len(logins) > MAX_REVIEWERS:
+        return ["{} editors, but an environment can only have {} reviewers".format(len(logins), MAX_REVIEWERS)]
+    reviewers = [{"type": "User", "id": user_id(login)} for login in logins]
+    path = "repos/{}/environments/{}".format(repo, ENVIRONMENT)
+    problems = []
+
+    current = gh_json(path, allow_404=True)
+    if current is None:
+        problems.append("no {} environment".format(ENVIRONMENT))
+    else:
+        rules = {r["type"]: r for r in current.get("protection_rules", [])}
+        current_reviewers = sorted(r["reviewer"]["login"] for r in rules.get("required_reviewers", {}).get("reviewers", [])
+                                   if r.get("type") == "User")
+        if current_reviewers != logins or any(r.get("type") != "User" for r in
+                                              rules.get("required_reviewers", {}).get("reviewers", [])):
+            problems.append("{} environment reviewers are {}, not the editors ({})".format(
+                ENVIRONMENT, ", ".join(current_reviewers) or "none", ", ".join(logins)))
+        if current.get("deployment_branch_policy") != {"protected_branches": False, "custom_branch_policies": True}:
+            problems.append("{} environment isn't limited to selected branches".format(ENVIRONMENT))
+        if any(r["type"] == "wait_timer" and r.get("wait_timer") for r in current.get("protection_rules", [])):
+            problems.append("{} environment has a wait timer".format(ENVIRONMENT))
+    if problems and not update and current is None:
+        return problems
+    if problems and update:
+        gh_api("-X", "PUT", path, input={
+            "wait_timer": 0,
+            "prevent_self_review": False,
+            "reviewers": reviewers,
+            "deployment_branch_policy": {"protected_branches": False, "custom_branch_policies": True},
+        })
+        print("  fixed: set up the {} environment ({})".format(ENVIRONMENT, "; ".join(problems)))
+        problems = []
+
+    # Exactly one branch policy: the branch main (type branch, so that a tag
+    # named main doesn't match).
+    policies_path = "{}/deployment-branch-policies".format(path)
+    policies = gh_json(policies_path)["branch_policies"]
+    for policy in policies:
+        if (policy["name"], policy.get("type")) != ("main", "branch"):
+            if not update:
+                problems.append("{} environment allows {} {}".format(ENVIRONMENT, policy.get("type"), policy["name"]))
+                continue
+            gh_api("-X", "DELETE", "{}/{}".format(policies_path, policy["id"]))
+            print("  fixed: no longer allowing {} {}".format(policy.get("type"), policy["name"]))
+    if not any((p["name"], p.get("type")) == ("main", "branch") for p in policies):
+        if not update:
+            problems.append("{} environment doesn't allow the main branch".format(ENVIRONMENT))
+        else:
+            gh_api("-X", "POST", policies_path, "-f", "name=main", "-f", "type=branch")
+            print("  fixed: allowed the main branch")
+    return problems
+
+
+REPO_CHECKS = [check_bot_access, check_branch_protection, check_environment]
 
 
 def settings(shortnames, update):
