@@ -487,6 +487,9 @@ def check_site_property_everywhere(shortnames):
     if schema.get("values_editable_by", "org_actors") != "org_actors":
         problems.append("repository admins can set the \"{}\" custom property, so any of them could deploy to any "
                         "site; only organization actors should".format(PROPERTY))
+    if schema.get("value_type") != "string" or schema.get("default_value") not in (None, ""):
+        problems.append("the \"{}\" custom property should be a string with no default value (a default would "
+                        "give every repository a site)".format(PROPERTY))
     try:
         pages = json.loads(gh_api("orgs/{}/properties/values".format(ORG), "--paginate", "--slurp"))
     except RuntimeError as e:
