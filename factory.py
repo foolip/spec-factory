@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 
-import argparse, os, subprocess, uuid, json, requests
+import argparse, functools, os, subprocess, uuid, json, requests
 
 OBSOLETE_FILES = [".travis.yml", "deploy_key.enc", "CONTRIBUTING.md", "PULL_REQUEST_TEMPLATE.md"]
 TEMPLATES = {}
@@ -149,6 +149,181 @@ def create_pr(shortname):
     os.chdir(".")
 
 
+# Repository settings on GitHub, for --check-settings and --update-settings.
+# Each check takes whether to fix problems and "whatwg/<shortname>", and
+# returns the problems that remain.
+
+REQUIRED_CHECKS = ["Build", "Participation"]
+# Rulesets with names ending in this are spec-factory's; others are left alone.
+MANAGED = " (via spec-factory, do not edit)"
+
+
+def gh_api(*args, input=None, allow_404=False):
+    command = ["gh", "api", *args]
+    if input is not None:
+        command += ["--input", "-"]
+        input = json.dumps(input)
+    result = subprocess.run(command, input=input, capture_output=True, text=True)
+    if result.returncode != 0:
+        if allow_404 and "HTTP 404" in result.stderr:
+            return None
+        raise RuntimeError(f"gh api {' '.join(args)}: {result.stderr.strip()}")
+    return result.stdout
+
+
+def gh_json(*args, **kwargs):
+    output = gh_api(*args, **kwargs)
+    return None if output is None else json.loads(output)
+
+
+def gh_list(path):
+    return [item for page in gh_json(path, "--paginate", "--slurp") for item in page]
+
+
+def contains(expected, actual):
+    """Whether `actual` has everything in `expected`. GitHub adds defaults."""
+    if isinstance(expected, dict):
+        return isinstance(actual, dict) and all(k in actual and contains(v, actual[k]) for k, v in expected.items())
+    if isinstance(expected, list):
+        return isinstance(actual, list) and len(expected) == len(actual) and all(
+            any(contains(e, a) for a in actual) for e in expected)
+    return expected == actual
+
+
+def standard(shortname):
+    """A standard and its workstream in db.json."""
+    for workstream in DB["workstreams"]:
+        for entry in workstream["standards"]:
+            if href_to_shortname(entry["href"]) == shortname:
+                return entry, workstream
+    raise RuntimeError(f"{shortname} isn't in db.json")
+
+
+def editor_logins(repo):
+    editors = standard(repo.split("/")[1])[1]["editors"]
+    unmapped = [e["name"] for e in editors if not e.get("github")]
+    if unmapped:
+        raise RuntimeError(f"no \"github\" in whatwg/sg's db.json for {', '.join(unmapped)}")
+    return sorted({e["github"] for e in editors})
+
+
+@functools.cache
+def user_id(login):
+    return gh_json(f"users/{login}")["id"]
+
+
+@functools.cache
+def organization_owners():
+    return {m["login"] for m in gh_list("orgs/whatwg/members?role=admin&per_page=100")}
+
+
+def check_bot_access(update, repo):
+    # whatbot needs write access to report the Participation check.
+    permission = gh_api(f"repos/{repo}/collaborators/whatbot/permission", "--jq", ".permission").strip()
+    if permission in ("admin", "write"):
+        return []
+    if not update:
+        return [f"whatbot has {permission} access, needs write"]
+    gh_api("-X", "PUT", f"repos/{repo}/collaborators/whatbot", "-f", "permission=push")
+    print(f"  fixed: gave whatbot write access (was {permission})")
+    return []
+
+
+def check_no_admins(update, repo):
+    # Admins can change the rulesets, so only organization owners should be. Only reported, as fixing it takes access
+    # away from people.
+    owners = organization_owners()
+    admins = sorted(u["login"] for u in gh_list(f"repos/{repo}/collaborators?affiliation=direct&per_page=100")
+                    if u["permissions"]["admin"] and u["login"] not in owners)
+    teams = sorted(f"team {t['slug']}" for t in gh_list(f"repos/{repo}/teams?per_page=100")
+                   if t["permission"] == "admin")
+    return [f"admin access, which only organization owners should have: {', '.join(admins + teams)}"] if admins + teams else []
+
+
+def pull_request_rule(approvals):
+    return {"type": "pull_request", "parameters": {
+        "required_approving_review_count": approvals,
+        "dismiss_stale_reviews_on_push": False,
+        "require_code_owner_review": False,
+        "require_last_push_approval": False,
+        "required_review_thread_resolution": False,
+    }}
+
+
+def desired_rulesets(repo):
+    # A bypass applies to a whole ruleset, so the review requirement, which
+    # editors can bypass when merging a pull request, is a ruleset of its own.
+    rulesets = {
+        "default": ([
+            {"type": "deletion"},
+            {"type": "non_fast_forward"},
+            {"type": "required_linear_history"},
+            pull_request_rule(0),
+            {"type": "required_status_checks", "parameters": {
+                "strict_required_status_checks_policy": False,
+                "required_status_checks": [{"context": c} for c in REQUIRED_CHECKS],
+            }},
+        ], []),
+        "approval": ([pull_request_rule(1)], [
+            {"actor_type": "User", "actor_id": user_id(login), "bypass_mode": "pull_request"}
+            for login in editor_logins(repo)]),
+    }
+    return {name + MANAGED: {
+        "name": name + MANAGED, "target": "branch", "enforcement": "active", "bypass_actors": bypass,
+        "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}}, "rules": rules,
+    } for name, (rules, bypass) in rulesets.items()}
+
+
+def check_branch_protection(update, repo):
+    # Before the first --update-settings, make sure pull requests report
+    # REQUIRED_CHECKS, or none can be merged.
+    desired = desired_rulesets(repo)
+    existing = {r["name"]: r["id"] for r in gh_json(f"repos/{repo}/rulesets")
+                if r["source_type"] == "Repository" and r["name"].endswith(MANAGED)}
+    problems = []
+    for name, wanted in desired.items():
+        if name in existing and contains(wanted, gh_json(f"repos/{repo}/rulesets/{existing[name]}")):
+            continue
+        if not update:
+            problems.append(f"ruleset {name!r} is {'different' if name in existing else 'missing'}")
+        elif name in existing:
+            gh_api("-X", "PUT", f"repos/{repo}/rulesets/{existing[name]}", input=wanted)
+            print(f"  fixed: updated the ruleset {name!r}")
+        else:
+            gh_api("-X", "POST", f"repos/{repo}/rulesets", input=wanted)
+            print(f"  fixed: created the ruleset {name!r}")
+    return problems + [f"ruleset {name!r} isn't in factory.py; delete it by hand"
+                       for name in sorted(set(existing) - set(desired))]
+
+
+REPO_CHECKS = [check_bot_access, check_no_admins, check_branch_protection]
+
+
+def settings(shortnames, update):
+    """Returns whether all settings are (now) right."""
+    checks = [(f"whatwg/{s}", lambda check=check, s=s: check(update, f"whatwg/{s}"))
+               for s in shortnames for check in REPO_CHECKS]
+    ok = True
+    printed = None
+    for name, check in checks:
+        if name != printed:
+            print(name)
+            printed = name
+        try:
+            problems = check()
+        except RuntimeError as e:
+            problems = [str(e)]
+        for problem in problems:
+            print(f"  problem: {problem}")
+        ok = ok and not problems
+    return ok
+
+
+def all_shortnames():
+    return [href_to_shortname(standard["href"])
+            for workstream in DB["workstreams"] for standard in workstream["standards"]]
+
+
 def update_all_standards(create_prs = False):
     for workstream in DB["workstreams"]:
         for standard in workstream["standards"]:
@@ -171,7 +346,19 @@ def main():
     parser.add_argument("--single", nargs=2, type=str, metavar=("<shortname>", "<h1>"), help="generate a single standard, e.g., --single xhr XMLHttpRequest")
     parser.add_argument("--all", action="store_true", help="generate all standards (as per SG's db.json)")
     parser.add_argument("--create-prs", action="store_true", help="create PRs; can only be used in combination with --all")
+    parser.add_argument("--check-settings", action="store_true", help="instead of files, check the GitHub repository settings (needs gh); use with --all or --single")
+    parser.add_argument("--update-settings", action="store_true", help="instead of files, fix the GitHub repository settings (needs gh, with admin access); use with --all or --single")
     args = parser.parse_args()
+
+    if args.check_settings or args.update_settings:
+        if args.all:
+            shortnames = all_shortnames()
+        elif args.single:
+            shortnames = [args.single[0]]
+        else:
+            parser.print_help()
+            exit(1)
+        exit(0 if settings(shortnames, args.update_settings) else 1)
 
     if args.single and not args.create_prs:
         update_files(args.single[0], args.single[1])
