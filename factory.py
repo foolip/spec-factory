@@ -216,23 +216,23 @@ def pull_request_rule(approvals):
     }}
 
 
-def editors(shortname):
-    """The editors of a standard's workstream, per db.json, as (name, GitHub
-    login or None) pairs."""
+def standard(shortname):
+    """A standard and its workstream, from db.json."""
     for workstream in DB["workstreams"]:
-        for standard in workstream["standards"]:
-            if href_to_shortname(standard["href"]) == shortname:
-                return [(p["name"], p.get("github")) for p in workstream["editors"]]
+        for entry in workstream["standards"]:
+            if href_to_shortname(entry["href"]) == shortname:
+                return entry, workstream
     raise RuntimeError("{} isn't in db.json".format(shortname))
 
 
 def editor_logins(shortname):
-    """The editors' GitHub logins, sorted. Raises if db.json lacks any."""
-    people = editors(shortname)
-    unmapped = [name for name, login in people if not login]
+    """The GitHub logins of the editors of a standard's workstream, sorted.
+    Raises if db.json lacks any."""
+    editors = standard(shortname)[1]["editors"]
+    unmapped = [e["name"] for e in editors if not e.get("github")]
     if unmapped:
         raise RuntimeError("no \"github\" in whatwg/sg's db.json for: {}".format(", ".join(unmapped)))
-    return sorted({login for _, login in people})
+    return sorted({e["github"] for e in editors})
 
 
 USER_IDS = {}
@@ -270,18 +270,6 @@ def desired_rulesets(repo):
     return rulesets
 
 
-def reported_checks(repo, ref):
-    runs = gh_api("repos/{}/commits/{}/check-runs".format(repo, ref), "--paginate", "--jq", ".check_runs[].name")
-    statuses = gh_api("repos/{}/commits/{}/status".format(repo, ref), "--jq", ".statuses[].context")
-    return set(runs.split("\n") + statuses.split("\n")) - {""}
-
-
-def latest_merged_pull_request(repo, branch):
-    pulls = gh_json("repos/{}/pulls?state=closed&base={}&sort=updated&direction=desc&per_page=30".format(repo, branch))
-    merged = [p for p in pulls if p.get("merged_at")]
-    return max(merged, key=lambda p: p["merged_at"]) if merged else None
-
-
 def check_bot_access(update, repo):
     """whatbot reports the Participation check (a commit status), which needs
     write access."""
@@ -296,27 +284,13 @@ def check_bot_access(update, repo):
 
 
 def check_branch_protection(update, repo):
-    """The default branch is protected by the rulesets from desired_rulesets,
-    and no others whose names end in MANAGED."""
+    """The default branch is protected by the rulesets from desired_rulesets.
+    Others whose names end in MANAGED are reported, to be deleted by hand.
+    Requiring checks that pull requests don't report would block merging, so
+    a new standard's pull requests need to report REQUIRED_CHECKS first."""
     desired = desired_rulesets(repo)
-    branch = gh_api("repos/{}".format(repo), "--jq", ".default_branch").strip()
     existing = {r["name"]: r["id"] for r in gh_json("repos/{}/rulesets".format(repo))
-                if r.get("source_type") == "Repository"
-                and r["name"].endswith(MANAGED)}
-
-    # Requiring checks that pull requests don't report would block them all,
-    # so don't start protecting the branch until they do. (Not the branch
-    # itself: Participation is only reported on pull requests, and squashing
-    # or rebasing makes new commits.)
-    if DEFAULT_RULESET not in existing:
-        pull = latest_merged_pull_request(repo, branch)
-        if pull is None:
-            return ["no merged pull requests to {} to see which checks they report, so not adding rulesets".format(branch)]
-        missing = [c for c in REQUIRED_CHECKS if c not in reported_checks(repo, pull["head"]["sha"])]
-        if missing:
-            return ["the latest merged pull request (#{}) doesn't report {}, so not adding rulesets".format(
-                pull["number"], ", ".join(missing))]
-
+                if r.get("source_type") == "Repository" and r["name"].endswith(MANAGED)}
     problems = []
     for name, wanted in desired.items():
         if name not in existing:
@@ -331,12 +305,8 @@ def check_branch_protection(update, repo):
                 continue
             gh_api("-X", "PUT", "repos/{}/rulesets/{}".format(repo, existing[name]), input=wanted)
             print("  fixed: updated the ruleset {!r}".format(name))
-    for name in set(existing) - set(desired):
-        if not update:
-            problems.append("ruleset {!r} isn't wanted by factory.py".format(name))
-            continue
-        gh_api("-X", "DELETE", "repos/{}/rulesets/{}".format(repo, existing[name]))
-        print("  fixed: deleted the ruleset {!r}".format(name))
+    for name in sorted(set(existing) - set(desired)):
+        problems.append("ruleset {!r} isn't in factory.py; delete it by hand".format(name))
     return problems
 
 
@@ -350,61 +320,57 @@ MAX_REVIEWERS = 6  # GitHub's limit
 
 
 def check_environment(update, repo):
-    shortname = repo.split("/")[1]
-    logins = editor_logins(shortname)
+    logins = editor_logins(repo.split("/")[1])
     if len(logins) > MAX_REVIEWERS:
         return ["{} editors, but an environment can only have {} reviewers".format(len(logins), MAX_REVIEWERS)]
-    reviewers = [{"type": "User", "id": user_id(login)} for login in logins]
     path = "repos/{}/environments/{}".format(repo, ENVIRONMENT)
-    problems = []
-
+    wanted = {
+        "reviewers": [("User", login) for login in logins],
+        "prevent_self_review": False,
+        "wait_timer": 0,
+        "can_admins_bypass": False,
+        "deployment_branch_policy": {"protected_branches": False, "custom_branch_policies": True},
+    }
     current = gh_json(path, allow_404=True)
-    if current is None:
-        problems.append("no {} environment".format(ENVIRONMENT))
-    else:
-        rules = {r["type"]: r for r in current.get("protection_rules", [])}
-        current_reviewers = sorted(r["reviewer"]["login"] for r in rules.get("required_reviewers", {}).get("reviewers", [])
-                                   if r.get("type") == "User")
-        if current_reviewers != logins or any(r.get("type") != "User" for r in
-                                              rules.get("required_reviewers", {}).get("reviewers", [])):
-            problems.append("{} environment reviewers are {}, not the editors ({})".format(
-                ENVIRONMENT, ", ".join(current_reviewers) or "none", ", ".join(logins)))
-        if current.get("deployment_branch_policy") != {"protected_branches": False, "custom_branch_policies": True}:
-            problems.append("{} environment isn't limited to selected branches".format(ENVIRONMENT))
-        if any(r["type"] == "wait_timer" and r.get("wait_timer") for r in current.get("protection_rules", [])):
-            problems.append("{} environment has a wait timer".format(ENVIRONMENT))
-        if current.get("can_admins_bypass", True):
-            problems.append("administrators can bypass the {} environment's rules".format(ENVIRONMENT))
-    if problems and not update and current is None:
-        return problems
-    if problems and update:
-        gh_api("-X", "PUT", path, input={
-            "wait_timer": 0,
-            "prevent_self_review": False,
-            "can_admins_bypass": False,
-            "reviewers": reviewers,
-            "deployment_branch_policy": {"protected_branches": False, "custom_branch_policies": True},
-        })
-        print("  fixed: set up the {} environment ({})".format(ENVIRONMENT, "; ".join(problems)))
-        problems = []
+    if current is None and not update:
+        return ["no {} environment".format(ENVIRONMENT)]
+    rules = {r["type"]: r for r in (current or {}).get("protection_rules", [])}
+    reviewers = rules.get("required_reviewers", {})
+    actual = {
+        "reviewers": sorted((r.get("type"), r["reviewer"].get("login")) for r in reviewers.get("reviewers", [])),
+        "prevent_self_review": reviewers.get("prevent_self_review", False),
+        "wait_timer": rules.get("wait_timer", {}).get("wait_timer", 0),
+        "can_admins_bypass": (current or {}).get("can_admins_bypass", True),
+        "deployment_branch_policy": (current or {}).get("deployment_branch_policy"),
+    }
+    different = [key for key in wanted if actual[key] != wanted[key]]
+    problems = []
+    if different:
+        if not update:
+            problems.append("{} environment's {} differ from factory.py".format(ENVIRONMENT, ", ".join(different)))
+        else:
+            gh_api("-X", "PUT", path, input={**wanted, "reviewers": [{"type": "User", "id": user_id(login)}
+                                                                    for login in logins]})
+            print("  fixed: set up the {} environment ({})".format(
+                ENVIRONMENT, "it was missing" if current is None else ", ".join(different)))
 
     # Exactly one branch policy: the branch main (type branch, so that a tag
     # named main doesn't match).
     policies_path = "{}/deployment-branch-policies".format(path)
     policies = gh_json(policies_path)["branch_policies"]
-    for policy in policies:
-        if (policy["name"], policy.get("type")) != ("main", "branch"):
-            if not update:
-                problems.append("{} environment allows {} {}".format(ENVIRONMENT, policy.get("type"), policy["name"]))
-                continue
-            gh_api("-X", "DELETE", "{}/{}".format(policies_path, policy["id"]))
-            print("  fixed: no longer allowing {} {}".format(policy.get("type"), policy["name"]))
-    if not any((p["name"], p.get("type")) == ("main", "branch") for p in policies):
+    allowed = [(p.get("type"), p["name"]) for p in policies]
+    if allowed != [("branch", "main")]:
         if not update:
-            problems.append("{} environment doesn't allow the main branch".format(ENVIRONMENT))
+            problems.append("{} environment allows {}, not just the main branch".format(
+                ENVIRONMENT, ", ".join("{} {}".format(*a) for a in allowed) or "nothing"))
         else:
-            gh_api("-X", "POST", policies_path, "-f", "name=main", "-f", "type=branch")
-            print("  fixed: allowed the main branch")
+            for policy in policies:
+                if (policy.get("type"), policy["name"]) != ("branch", "main"):
+                    gh_api("-X", "DELETE", "{}/{}".format(policies_path, policy["id"]))
+            if ("branch", "main") not in allowed:
+                gh_api("-X", "POST", policies_path, "-f", "name=main", "-f", "type=branch")
+            print("  fixed: allowed just the main branch (was {})".format(
+                ", ".join("{} {}".format(*a) for a in allowed) or "nothing"))
     return problems
 
 
@@ -419,11 +385,7 @@ SITE_REPOSITORY = ("whatwg/whatwg.org", "whatwg.org")
 
 def standard_host(shortname):
     """A standard's host, from its href in db.json."""
-    for workstream in DB["workstreams"]:
-        for standard in workstream["standards"]:
-            if href_to_shortname(standard["href"]) == shortname:
-                return urllib.parse.urlsplit(standard["href"]).hostname
-    raise RuntimeError("{} isn't in db.json".format(shortname))
+    return urllib.parse.urlsplit(standard(shortname)[0]["href"]).hostname
 
 
 def check_site_property(update, repo):
