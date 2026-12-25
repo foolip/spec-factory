@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 
-import argparse, functools, os, subprocess, uuid, json, requests
+import argparse, functools, os, subprocess, uuid, json, requests, urllib.parse
 
 OBSOLETE_FILES = [".travis.yml", "deploy_key.enc", "CONTRIBUTING.md", "PULL_REQUEST_TEMPLATE.md"]
 TEMPLATES = {}
@@ -230,7 +230,8 @@ def check_bot_access(update, repo):
 
 
 def check_no_admins(update, repo):
-    # Admins can change the rulesets, so only organization owners should be. Only reported, as fixing it takes access
+    # Admins can change the rulesets and the production environment, so only
+    # organization owners should be. Only reported, as fixing it takes access
     # away from people.
     owners = organization_owners()
     admins = sorted(u["login"] for u in gh_list(f"repos/{repo}/collaborators?affiliation=direct&per_page=100")
@@ -296,12 +297,93 @@ def check_branch_protection(update, repo):
                        for name in sorted(set(existing) - set(desired))]
 
 
-REPO_CHECKS = [check_bot_access, check_no_admins, check_branch_protection]
+def check_environment(update, repo):
+    # whatwg/deploy only gives upload credentials to jobs in the production
+    # environment, which only runs from main, once an editor approves.
+    path = f"repos/{repo}/environments/production"
+    logins = editor_logins(repo)
+    wanted = {
+        "reviewers": [("User", login) for login in logins],
+        "prevent_self_review": False,
+        "wait_timer": 0,
+        "can_admins_bypass": False,
+        "deployment_branch_policy": {"protected_branches": False, "custom_branch_policies": True},
+    }
+    current = gh_json(path, allow_404=True)
+    if current is None and not update:
+        return ["no production environment"]
+    current = current or {}
+    rules = {r["type"]: r for r in current.get("protection_rules", [])}
+    reviewers = rules.get("required_reviewers", {})
+    actual = {
+        "reviewers": sorted((r["type"], r["reviewer"].get("login")) for r in reviewers.get("reviewers", [])),
+        "prevent_self_review": reviewers.get("prevent_self_review", False),
+        "wait_timer": rules.get("wait_timer", {}).get("wait_timer", 0),
+        "can_admins_bypass": current.get("can_admins_bypass", True),
+        "deployment_branch_policy": current.get("deployment_branch_policy"),
+    }
+    different = [key for key in wanted if actual[key] != wanted[key]]
+    problems = []
+    if different and not update:
+        problems.append(f"production environment's {', '.join(different)} differ")
+    elif different:
+        gh_api("-X", "PUT", path, input={**wanted, "reviewers": [{"type": "User", "id": user_id(l)} for l in logins]})
+        print(f"  fixed: set up the production environment ({', '.join(different)})")
+
+    # Only the branch main (as a branch, so that a tag named main doesn't count).
+    policies = gh_json(f"{path}/deployment-branch-policies")["branch_policies"]
+    others = [p for p in policies if (p["type"], p["name"]) != ("branch", "main")]
+    if others or len(policies) == len(others):
+        if not update:
+            problems.append("production environment doesn't allow just the main branch")
+        else:
+            for policy in others:
+                gh_api("-X", "DELETE", f"{path}/deployment-branch-policies/{policy['id']}")
+            if len(policies) == len(others):
+                gh_api("-X", "POST", f"{path}/deployment-branch-policies", "-f", "name=main", "-f", "type=branch")
+            print("  fixed: allowed just the main branch")
+    return problems
 
 
-def settings(shortnames, update):
-    """Returns whether all settings are (now) right."""
-    checks = [(f"whatwg/{s}", lambda check=check, s=s: check(update, f"whatwg/{s}"))
+def standard_host(shortname):
+    return urllib.parse.urlsplit(standard(shortname)[0]["href"]).hostname
+
+
+def check_site_property(update, repo):
+    # whatwg/deploy uploads to the site in the "site" custom property, which
+    # only organization owners can set, so it's only checked.
+    expected = standard_host(repo.split("/")[1])
+    value = {v["property_name"]: v["value"] for v in gh_json(f"repos/{repo}/properties/values")}.get("site")
+    return [] if value == expected else [f"\"site\" custom property is {value or 'unset'}, needs {expected}"]
+
+
+def check_site_property_everywhere(shortnames):
+    # Repository admins mustn't be able to set it, and no repository may have
+    # a value that isn't its own.
+    schema = gh_json("orgs/whatwg/properties/schema/site")
+    problems = []
+    if schema.get("values_editable_by") != "org_actors":
+        problems.append("\"site\" custom property is editable by repository admins")
+    if schema["value_type"] != "string" or schema.get("default_value"):
+        problems.append("\"site\" custom property isn't a string without a default")
+    expected = {f"whatwg/{s}": standard_host(s) for s in shortnames}
+    expected["whatwg/whatwg.org"] = "whatwg.org"
+    for repo in gh_list("orgs/whatwg/properties/values?per_page=100"):
+        value = {v["property_name"]: v["value"] for v in repo["properties"]}.get("site")
+        name = repo["repository_full_name"]
+        if value and value != expected.get(name):
+            problems.append(f"{name} has \"site\" {value}, should have {expected.get(name, 'none')}")
+    return problems
+
+
+REPO_CHECKS = [check_bot_access, check_no_admins, check_branch_protection, check_environment, check_site_property]
+
+
+def settings(shortnames, update, everywhere=False):
+    """Returns whether all settings are (now) right. With everywhere (--all),
+    also checks the organization."""
+    checks = [("whatwg", lambda: check_site_property_everywhere(shortnames))] if everywhere else []
+    checks += [(f"whatwg/{s}", lambda check=check, s=s: check(update, f"whatwg/{s}"))
                for s in shortnames for check in REPO_CHECKS]
     ok = True
     printed = None
@@ -358,7 +440,7 @@ def main():
         else:
             parser.print_help()
             exit(1)
-        exit(0 if settings(shortnames, args.update_settings) else 1)
+        exit(0 if settings(shortnames, args.update_settings, everywhere=args.all) else 1)
 
     if args.single and not args.create_prs:
         update_files(args.single[0], args.single[1])
