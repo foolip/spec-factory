@@ -54,7 +54,7 @@ def copy_and_fill_templates(variables):
 
 def fill_template(contents, variables):
     for variable, data in variables.items():
-        if variable in ("not_these_templates", "readme", "settings"):
+        if variable in ("not_these_templates", "readme"):
             continue
         elif variable == "extra_files" and data != "":
             data = "\n\tEXTRA_FILES=\"{}\" \\".format(data)
@@ -168,13 +168,11 @@ REQUIRED_CHECKS = ["Build", "Participation"]
 #                           requests: they can merge their own pull requests,
 #                           but still not push directly or skip the checks
 #
-# "settings" in factory.json adjusts these per standard:
-#   "extra_required_checks": ["Test"]   checks required besides REQUIRED_CHECKS
-#   "require_up_to_date": true          branches must be up to date to merge
+# Anything a standard needs beyond these, like more required checks, goes in
+# rulesets of its own, made by hand. Classic branch protection is left alone.
 MANAGED = " (via spec-factory, do not edit)"
 DEFAULT_RULESET = "default" + MANAGED
 APPROVAL_RULESET = "approval" + MANAGED
-SETTINGS = {"extra_required_checks", "require_up_to_date"}
 BRANCH = {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}}
 
 
@@ -253,15 +251,8 @@ def ruleset(name, rules, bypass_actors=()):
 
 def desired_rulesets(repo):
     """The rulesets a standard's repository should have, by name. Raises if
-    factory.json or db.json is missing something."""
-    shortname = repo.split("/")[1]
-    settings = FACTORY_DB.get(shortname, {}).get("settings", {})
-    unknown = set(settings) - SETTINGS
-    if unknown:
-        raise RuntimeError("unknown settings in factory.json: {}".format(", ".join(sorted(unknown))))
-    logins = editor_logins(shortname)
-
-    checks = REQUIRED_CHECKS + [c for c in settings.get("extra_required_checks", []) if c not in REQUIRED_CHECKS]
+    db.json is missing something."""
+    logins = editor_logins(repo.split("/")[1])
     rulesets = {}
     rulesets[DEFAULT_RULESET] = ruleset(DEFAULT_RULESET, [
         {"type": "deletion"},
@@ -269,19 +260,14 @@ def desired_rulesets(repo):
         {"type": "required_linear_history"},
         pull_request_rule(0),
         {"type": "required_status_checks", "parameters": {
-            "strict_required_status_checks_policy": settings.get("require_up_to_date", False),
-            "required_status_checks": [{"context": c} for c in checks],
+            "strict_required_status_checks_policy": False,
+            "required_status_checks": [{"context": c} for c in REQUIRED_CHECKS],
         }},
     ])
     rulesets[APPROVAL_RULESET] = ruleset(APPROVAL_RULESET, [pull_request_rule(1)], [
         {"actor_type": "User", "actor_id": user_id(login), "bypass_mode": "pull_request"}
         for login in logins])
     return rulesets
-
-
-def required_checks(rulesets):
-    return [c["context"] for rule in rulesets[DEFAULT_RULESET]["rules"] if rule["type"] == "required_status_checks"
-            for c in rule["parameters"]["required_status_checks"]]
 
 
 def reported_checks(repo, ref):
@@ -310,9 +296,8 @@ def check_bot_access(update, repo):
 
 
 def check_branch_protection(update, repo):
-    """The default branch is protected by the rulesets from desired_rulesets
-    (and no others whose names end in MANAGED), and no longer by classic branch
-    protection."""
+    """The default branch is protected by the rulesets from desired_rulesets,
+    and no others whose names end in MANAGED."""
     desired = desired_rulesets(repo)
     branch = gh_api("repos/{}".format(repo), "--jq", ".default_branch").strip()
     existing = {r["name"]: r["id"] for r in gh_json("repos/{}/rulesets".format(repo))
@@ -327,7 +312,7 @@ def check_branch_protection(update, repo):
         pull = latest_merged_pull_request(repo, branch)
         if pull is None:
             return ["no merged pull requests to {} to see which checks they report, so not adding rulesets".format(branch)]
-        missing = [c for c in required_checks(desired) if c not in reported_checks(repo, pull["head"]["sha"])]
+        missing = [c for c in REQUIRED_CHECKS if c not in reported_checks(repo, pull["head"]["sha"])]
         if missing:
             return ["the latest merged pull request (#{}) doesn't report {}, so not adding rulesets".format(
                 pull["number"], ", ".join(missing))]
@@ -352,31 +337,7 @@ def check_branch_protection(update, repo):
             continue
         gh_api("-X", "DELETE", "repos/{}/rulesets/{}".format(repo, existing[name]))
         print("  fixed: deleted the ruleset {!r}".format(name))
-    if problems:
-        return problems
-
-    # The rules in effect on the branch (anyone with read access can see
-    # these) must include all of the above before classic branch protection
-    # can go.
-    effective = gh_json("repos/{}/rules/branches/{}".format(repo, branch))
-    for rule in (rule for r in desired.values() for rule in r["rules"]):
-        if not any(contains(rule, r) for r in effective):
-            problems.append("rule {} isn't in effect on {}".format(rule["type"], branch))
-    if problems:
-        return problems
-
-    # Reading classic branch protection needs admin access; without it, this
-    # part isn't checked.
-    try:
-        classic = gh_json("repos/{}/branches/{}/protection".format(repo, branch), allow_404=True)
-    except RuntimeError:
-        classic = None
-    if classic is not None:
-        if not update:
-            return ["{} still has classic branch protection (redundant)".format(branch)]
-        gh_api("-X", "DELETE", "repos/{}/branches/{}/protection".format(repo, branch))
-        print("  fixed: deleted classic branch protection")
-    return []
+    return problems
 
 
 # The deploy job (see .github/workflows/build.yml.template) runs in this
